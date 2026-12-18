@@ -1,0 +1,406 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  WarmReach - Blanket Run Winter Relief Platform
+  Serverless REST API, DynamoDB Transactional Inventory, Cognito Auth, S3, EventBridge, SNS.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  CorsOrigin:
+    Type: String
+    Default: '*'
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 512
+    Runtime: nodejs20.x
+    Environment:
+      Variables:
+        DYNAMODB_TABLE_PREFIX: !Sub 'warmreach-${Environment}'
+        S3_BUCKET_NAME: !Ref MediaBucket
+        SNS_TOPIC_ARN: !Ref AlertsTopic
+        COGNITO_USER_POOL_ID: !Ref WarmReachUserPool
+        COGNITO_CLIENT_ID: !Ref WarmReachUserPoolClient
+        RESERVATION_EXPIRY_MINUTES: '30'
+        CORS_ORIGIN: !Ref CorsOrigin
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Cognito Authentication & Role Groups
+  # ---------------------------------------------------------------------------
+  WarmReachUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'warmreach-users-${Environment}'
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+
+  WarmReachUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub 'warmreach-web-${Environment}'
+      UserPoolId: !Ref WarmReachUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  DonorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: DONOR
+      UserPoolId: !Ref WarmReachUserPool
+
+  VolunteerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: VOLUNTEER
+      UserPoolId: !Ref WarmReachUserPool
+
+  ShelterManagerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: SHELTER_MANAGER
+      UserPoolId: !Ref WarmReachUserPool
+
+  CenterManagerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: CENTER_MANAGER
+      UserPoolId: !Ref WarmReachUserPool
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: ADMIN
+      UserPoolId: !Ref WarmReachUserPool
+
+  # ---------------------------------------------------------------------------
+  # Private S3 Bucket for Donation & Delivery Proof Media
+  # ---------------------------------------------------------------------------
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'warmreach-media-${Environment}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldEvidence
+            Status: Enabled
+            ExpirationInDays: 180
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, HEAD]
+            AllowedOrigins: [!Ref CorsOrigin]
+            MaxAge: 3000
+
+  # ---------------------------------------------------------------------------
+  # SNS Topic for Emergency & Operational Alerts
+  # ---------------------------------------------------------------------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'warmreach-alerts-${Environment}'
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB Tables (On-Demand Billing + Encryption at Rest)
+  # ---------------------------------------------------------------------------
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Users'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: email, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema: [{ AttributeName: email, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  OrganizationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Organizations'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: organizationId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: organizationId, KeyType: HASH }
+
+  CollectionCentersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-CollectionCenters'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: collectionCenterId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: collectionCenterId, KeyType: HASH }
+
+  SheltersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Shelters'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: shelterId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: shelterId, KeyType: HASH }
+
+  DonationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Donations'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: donationId, AttributeType: S }
+        - { AttributeName: donorId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: donationId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: DonorIndex
+          KeySchema: [{ AttributeName: donorId, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Inventory'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: inventoryId, AttributeType: S }
+        - { AttributeName: collectionCenterId, AttributeType: S }
+        - { AttributeName: category, AttributeType: S }
+      KeySchema:
+        - { AttributeName: inventoryId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: CenterCategoryIndex
+          KeySchema:
+            - { AttributeName: collectionCenterId, KeyType: HASH }
+            - { AttributeName: category, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  RequirementsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Requirements'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: requirementId, AttributeType: S }
+        - { AttributeName: shelterId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: requirementId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: ShelterIndex
+          KeySchema: [{ AttributeName: shelterId, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  DeliveryTasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-DeliveryTasks'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: taskId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+      KeySchema:
+        - { AttributeName: taskId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema: [{ AttributeName: status, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  ReservationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Reservations'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      TimeToLiveSpecification:
+        AttributeName: ttlEpoch
+        Enabled: true
+      AttributeDefinitions:
+        - { AttributeName: reservationId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: expiresAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: reservationId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: StatusExpiryIndex
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: expiresAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  DeliveriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Deliveries'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: deliveryId, AttributeType: S }
+        - { AttributeName: volunteerId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: deliveryId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: VolunteerIndex
+          KeySchema: [{ AttributeName: volunteerId, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  DeliveryEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-DeliveryEvents'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: eventId, AttributeType: S }
+        - { AttributeName: resourceId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: eventId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: ResourceIndex
+          KeySchema: [{ AttributeName: resourceId, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  NotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-Notifications'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: notificationId, AttributeType: S }
+        - { AttributeName: recipientId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: notificationId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: RecipientIndex
+          KeySchema: [{ AttributeName: recipientId, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  EmergencyRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-EmergencyRequests'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: emergencyId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: emergencyId, KeyType: HASH }
+
+  VerificationTokensTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-VerificationTokens'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: tokenId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: tokenId, KeyType: HASH }
+
+  AuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-AuditLogs'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: auditId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: auditId, KeyType: HASH }
+
+  IdempotencyKeysTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'warmreach-${Environment}-IdempotencyKeys'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: { SSEEnabled: true }
+      TimeToLiveSpecification:
+        AttributeName: ttlEpoch
+        Enabled: true
+      AttributeDefinitions:
+        - { AttributeName: idempotencyKey, AttributeType: S }
+      KeySchema:
+        - { AttributeName: idempotencyKey, KeyType: HASH }
+
+  # ---------------------------------------------------------------------------
+  # API Gateway + Lambda Function + Scheduled Reservation Cleanup
+  # ---------------------------------------------------------------------------
+  WarmReachApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/warmreach-api-${Environment}'
+      RetentionInDays: 14
+
+  WarmReachApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'warmreach-api-${Environment}'
+      CodeUri: ../backend/
+      Handler: dist/lambda.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Sub 'warmreach-${Environment}-*'
+        - S3CrudPolicy:
+            BucketName: !Ref MediaBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+        ReservationExpirySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Input: '{"source": "aws.events", "job": "expireReservations"}'
+
+Outputs:
+  ApiEndpoint:
+    Description: WarmReach API Gateway endpoint URL
+    Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  CognitoUserPoolId:
+    Value: !Ref WarmReachUserPool
+  CognitoClientId:
+    Value: !Ref WarmReachUserPoolClient
+  MediaBucketName:
+    Value: !Ref MediaBucket
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
